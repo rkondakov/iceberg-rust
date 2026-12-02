@@ -533,6 +533,7 @@ impl TableMetadataBuilder {
     /// Does nothing if a snapshot id is not present.
     /// Records removed snapshot IDs once each, in the order they first appear
     /// in `snapshot_ids`.
+    /// Statistics and partition statistics of a removed snapshot are removed as well.
     /// Refs pointing to a removed snapshot are removed as well, see [`Self::remove_ref`].
     pub fn remove_snapshots(mut self, snapshot_ids: &[i64]) -> Self {
         let mut removed_snapshots = Vec::with_capacity(snapshot_ids.len());
@@ -545,8 +546,14 @@ impl TableMetadataBuilder {
 
         if !removed_snapshots.is_empty() {
             self.changes.push(TableUpdate::RemoveSnapshots {
-                snapshot_ids: removed_snapshots,
+                snapshot_ids: removed_snapshots.clone(),
             });
+        }
+
+        for snapshot_id in removed_snapshots {
+            self = self
+                .remove_statistics(snapshot_id)
+                .remove_partition_statistics(snapshot_id);
         }
 
         // Remove refs that are no longer valid
@@ -2799,6 +2806,61 @@ mod tests {
         }]);
         assert_eq!(result.metadata.refs, refs_before);
         assert_eq!(result.metadata.current_snapshot_id, Some(3));
+    }
+
+    #[test]
+    fn test_remove_snapshots_removes_their_statistics() {
+        let statistics = |snapshot_id| StatisticsFile {
+            snapshot_id,
+            statistics_path: format!("s3://a/b/stats-{snapshot_id}.puffin"),
+            file_size_in_bytes: 413,
+            file_footer_size_in_bytes: 42,
+            key_metadata: None,
+            blob_metadata: vec![],
+        };
+        let partition_statistics = |snapshot_id| PartitionStatisticsFile {
+            snapshot_id,
+            statistics_path: format!("s3://a/b/partition-stats-{snapshot_id}.parquet"),
+            file_size_in_bytes: 43,
+        };
+        let mut builder = metadata_with_snapshots_and_refs(&[1, 2, 3], &[
+            (MAIN_BRANCH, branch_ref(3)),
+            ("tag-on-1", tag_ref(1)),
+        ])
+        .into_builder(None);
+        for snapshot_id in [1, 2, 3] {
+            builder = builder
+                .set_statistics(statistics(snapshot_id))
+                .set_partition_statistics(partition_statistics(snapshot_id));
+        }
+        let metadata = builder.build().unwrap().metadata;
+
+        let result = metadata
+            .into_builder(None)
+            .remove_snapshots(&[2, 1])
+            .build()
+            .unwrap();
+
+        assert_eq!(result.changes, vec![
+            TableUpdate::RemoveSnapshots {
+                snapshot_ids: vec![2, 1]
+            },
+            TableUpdate::RemoveStatistics { snapshot_id: 2 },
+            TableUpdate::RemovePartitionStatistics { snapshot_id: 2 },
+            TableUpdate::RemoveStatistics { snapshot_id: 1 },
+            TableUpdate::RemovePartitionStatistics { snapshot_id: 1 },
+            TableUpdate::RemoveSnapshotRef {
+                ref_name: "tag-on-1".to_string()
+            },
+        ]);
+        assert_eq!(
+            result.metadata.statistics,
+            HashMap::from([(3, statistics(3))])
+        );
+        assert_eq!(
+            result.metadata.partition_statistics,
+            HashMap::from([(3, partition_statistics(3))])
+        );
     }
 
     #[test]
