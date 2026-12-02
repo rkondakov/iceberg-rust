@@ -758,11 +758,12 @@ mod tests {
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int32Type;
     use arrow_array::{
-        Array, ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, RecordBatch, RunArray,
-        StringArray,
+        Array, ArrayRef, BooleanArray, Float32Array, Float64Array, Int32Array, Int64Array,
+        RecordBatch, RunArray, StringArray,
     };
     use futures::{StreamExt, TryStreamExt, stream};
     use parquet::arrow::ArrowWriter;
+    use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
     use parquet::file::properties::WriterProperties;
     use uuid::Uuid;
 
@@ -770,7 +771,7 @@ mod tests {
     use crate::arrow::{
         ArrowReaderBuilder, ArrowReaderOptions, ParquetReadOptions, schema_to_arrow_schema,
     };
-    use crate::expr::{BoundPredicate, Reference};
+    use crate::expr::{BoundPredicate, Predicate, Reference};
     use crate::io::FileIO;
     use crate::memory::tests::new_memory_catalog;
     use crate::metadata_columns::{
@@ -781,9 +782,10 @@ mod tests {
     use crate::spec::{
         DataContentType, DataFileBuilder, DataFileFormat, Datum, FormatVersion, ListType, Literal,
         MAIN_BRANCH, ManifestEntry, ManifestListWriter, ManifestStatus, ManifestWriterBuilder,
-        MappedField, NameMapping, NestedField, NullOrder, Operation, PartitionSpec, PrimitiveType,
-        Schema, Snapshot, SortDirection, SortField, SortOrder, Struct, StructType, Summary,
-        TableMetadataBuilder, TableProperties, Transform, Type, UnboundPartitionSpec,
+        MappedField, NameMapping, NestedField, NullOrder, Operation, PartitionKey, PartitionSpec,
+        PrimitiveType, Schema, Snapshot, SortDirection, SortField, SortOrder, Struct, StructType,
+        Summary, TableMetadataBuilder, TableProperties, Transform, Type, UnboundPartitionField,
+        UnboundPartitionSpec,
     };
     use crate::table::Table;
     use crate::test_utils::scan::{
@@ -799,7 +801,10 @@ mod tests {
     };
     use crate::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
     use crate::writer::{IcebergWriter, IcebergWriterBuilder};
-    use crate::{Catalog, ErrorKind, NamespaceIdent, Result, Runtime, TableCreation, TableIdent};
+    use crate::{
+        Catalog, ErrorKind, NamespaceIdent, Result, Runtime, TableCommit, TableCreation,
+        TableIdent, TableUpdate,
+    };
 
     #[tokio::test]
     async fn test_table_scan_columns() {
@@ -4339,18 +4344,21 @@ mod tests {
         assert_eq!(y, (1100..1200).collect::<Vec<i64>>());
     }
 
-    /// Appends one data file holding `columns`, written with the table's current schema.
+    /// Appends one data file holding `columns`, written with the table's current schema and
+    /// `writer_properties` into `partition`, or unpartitioned if `None`.
     async fn append_data_file(
         catalog: &impl Catalog,
         table: Table,
         columns: Vec<ArrayRef>,
+        partition: Option<Struct>,
+        writer_properties: WriterProperties,
     ) -> Table {
         let schema = table.metadata().current_schema().clone();
         let batch =
             RecordBatch::try_new(Arc::new(schema_to_arrow_schema(&schema).unwrap()), columns)
                 .unwrap();
         let rolling_file_writer_builder = RollingFileWriterBuilder::new_with_default_file_size(
-            ParquetWriterBuilder::new(WriterProperties::default(), schema),
+            ParquetWriterBuilder::new(writer_properties, schema.clone()),
             table.file_io().clone(),
             DefaultLocationGenerator::new(table.metadata()).unwrap(),
             DefaultFileNameGenerator::new(
@@ -4359,8 +4367,12 @@ mod tests {
                 DataFileFormat::Parquet,
             ),
         );
+        let partition_key = partition.map(|partition| {
+            let spec = table.metadata().default_partition_spec().as_ref().clone();
+            PartitionKey::new(spec, schema, partition)
+        });
         let mut writer = DataFileWriterBuilder::new(rolling_file_writer_builder)
-            .build(None)
+            .build(partition_key)
             .await
             .unwrap();
         writer.write(batch).await.unwrap();
@@ -4410,10 +4422,16 @@ mod tests {
             .await
             .unwrap();
 
-        let table = append_data_file(&catalog, table, vec![
-            Arc::new(Int64Array::from(vec![1])),
-            Arc::new(StringArray::from(vec!["Alice"])),
-        ])
+        let table = append_data_file(
+            &catalog,
+            table,
+            vec![
+                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(StringArray::from(vec!["Alice"])),
+            ],
+            None,
+            WriterProperties::default(),
+        )
         .await;
 
         let tx = Transaction::new(&table);
@@ -4431,11 +4449,17 @@ mod tests {
             .unwrap();
         let table = tx.commit(&catalog).await.unwrap();
 
-        let table = append_data_file(&catalog, table, vec![
-            Arc::new(Int64Array::from(vec![2, 3])),
-            Arc::new(StringArray::from(vec!["Bob", "Eve"])),
-            Arc::new(StringArray::from(vec!["US", "CA"])),
-        ])
+        let table = append_data_file(
+            &catalog,
+            table,
+            vec![
+                Arc::new(Int64Array::from(vec![2, 3])),
+                Arc::new(StringArray::from(vec!["Bob", "Eve"])),
+                Arc::new(StringArray::from(vec!["US", "CA"])),
+            ],
+            None,
+            WriterProperties::default(),
+        )
         .await;
 
         let c = || Reference::new("c");
@@ -4737,6 +4761,238 @@ mod tests {
                     "status={status:?}, added={added:?}, existing={existing:?}, cow={cow}"
                 );
             }
+        }
+    }
+
+    /// Writes two files with `p` and `v` as `int` and `f` as `float`, promotes them to `long` and
+    /// `double`, and writes two more files. Every data file has two-row pages with page indexes.
+    async fn table_with_promoted_columns() -> Table {
+        let catalog = new_memory_catalog().await;
+        let namespace = NamespaceIdent::new(format!("ns-{}", Uuid::new_v4()));
+        catalog
+            .create_namespace(&namespace, HashMap::new())
+            .await
+            .unwrap();
+        let schema = |integer: PrimitiveType, floating: PrimitiveType| {
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::required(2, "p", Type::Primitive(integer.clone())).into(),
+                    NestedField::required(3, "v", Type::Primitive(integer)).into(),
+                    NestedField::required(4, "f", Type::Primitive(floating)).into(),
+                ])
+                .build()
+                .unwrap()
+        };
+        let partition_field = UnboundPartitionField::builder()
+            .source_ids(vec![2])
+            .name("p".to_string())
+            .transform(Transform::Identity)
+            .build()
+            .unwrap();
+        let mut table = catalog
+            .create_table(
+                &namespace,
+                TableCreation::builder()
+                    .name("t".to_string())
+                    .schema(schema(PrimitiveType::Int, PrimitiveType::Float))
+                    .partition_spec(
+                        UnboundPartitionSpec::builder()
+                            .add_partition_field(partition_field)
+                            .unwrap()
+                            .build(),
+                    )
+                    .build(),
+            )
+            .await
+            .unwrap();
+        let writer_properties = WriterProperties::builder()
+            .set_data_page_row_count_limit(2)
+            .set_write_batch_size(2)
+            .build();
+
+        for (first_id, p, v, f) in [
+            (1, 1, vec![10, 40, 20, 50], vec![1.1, 1.0, 1.0, 1.1]),
+            (5, 2, vec![10, 10, 60, 70], vec![1.0, 1.0, 2.0, 0.5]),
+        ] {
+            table = append_data_file(
+                &catalog,
+                table,
+                vec![
+                    Arc::new(Int64Array::from_iter_values(first_id..first_id + 4)),
+                    Arc::new(Int32Array::from(vec![p; 4])),
+                    Arc::new(Int32Array::from(v)),
+                    Arc::new(Float32Array::from(f)),
+                ],
+                Some(Struct::from_iter([Some(Literal::int(p))])),
+                writer_properties.clone(),
+            )
+            .await;
+        }
+
+        // No transaction action promotes a column yet.
+        let promotion = TableCommit::builder()
+            .ident(table.identifier().clone())
+            .updates(vec![
+                TableUpdate::AddSchema {
+                    schema: schema(PrimitiveType::Long, PrimitiveType::Double),
+                },
+                TableUpdate::SetCurrentSchema { schema_id: -1 },
+            ])
+            .requirements(vec![])
+            .build();
+        table = catalog.update_table(promotion).await.unwrap();
+
+        for (first_id, p, v, f) in [
+            (9, 1, vec![10, BEYOND_INT, 20, 45], vec![1.1, 1.2, 0.5, 1.0]),
+            (13, BEYOND_INT, vec![5, 15, 5, 15], vec![0.5, 1.1, 0.5, 0.5]),
+        ] {
+            table = append_data_file(
+                &catalog,
+                table,
+                vec![
+                    Arc::new(Int64Array::from_iter_values(first_id..first_id + 4)),
+                    Arc::new(Int64Array::from(vec![p; 4])),
+                    Arc::new(Int64Array::from(v)),
+                    Arc::new(Float64Array::from(f)),
+                ],
+                Some(Struct::from_iter([Some(Literal::long(p))])),
+                writer_properties.clone(),
+            )
+            .await;
+        }
+
+        let tasks: Vec<FileScanTask> = table
+            .scan()
+            .build()
+            .unwrap()
+            .plan_files()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(tasks.len(), 4);
+        for task in &tasks {
+            let file = table
+                .file_io()
+                .new_input(task.data_file_path())
+                .unwrap()
+                .read()
+                .await
+                .unwrap();
+            let metadata = ParquetMetaDataReader::new()
+                .with_page_index_policy(PageIndexPolicy::Required)
+                .parse_and_finish(&file)
+                .unwrap();
+            let page_index = metadata.page_index_for_row_group(0);
+            for column in 0..4 {
+                assert!(page_index.column_index(column).is_some());
+                let pages = page_index.offset_index(column).unwrap().page_locations();
+                assert_eq!(pages.len(), 2);
+            }
+        }
+        table
+    }
+
+    const BEYOND_INT: i64 = 3_000_000_000;
+
+    /// Checks the ids of the rows `predicate` returns, with and without page-index row selection.
+    async fn assert_filtered_ids(table: &Table, predicate: Predicate, expected: &[i64]) {
+        use arrow_array::types::Int64Type;
+
+        for row_selection in [false, true] {
+            let batches: Vec<RecordBatch> = table
+                .scan()
+                .select(["id"])
+                .with_filter(predicate.clone())
+                .build()
+                .unwrap()
+                .to_arrow(
+                    ArrowReaderOptions::builder()
+                        .with_row_selection_enabled(row_selection)
+                        .build(),
+                )
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            let mut ids: Vec<i64> = batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_primitive::<Int64Type>()
+                        .values()
+                        .to_vec()
+                })
+                .collect();
+            ids.sort();
+            assert_eq!(
+                ids, expected,
+                "{predicate}, row_selection = {row_selection}"
+            );
+        }
+    }
+
+    /// 1.1f32 promotes to 1.10000002384185791015625, above the double 1.1.
+    #[tokio::test]
+    async fn test_scan_filters_promoted_float() {
+        let table = table_with_promoted_columns().await;
+        let f = || Reference::new("f");
+
+        assert_filtered_ids(&table, f().greater_than(Datum::double(1.1)), &[1, 4, 7, 10]).await;
+        assert_filtered_ids(&table, f().equal_to(Datum::double(1.1)), &[9, 14]).await;
+    }
+
+    #[tokio::test]
+    async fn test_scan_filters_promoted_int() {
+        let table = table_with_promoted_columns().await;
+        let v = || Reference::new("v");
+
+        for (predicate, expected) in [
+            (v().less_than(Datum::long(25)), vec![
+                1, 3, 5, 6, 9, 11, 13, 14, 15, 16,
+            ]),
+            (v().less_than(Datum::long(BEYOND_INT)), vec![
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16,
+            ]),
+            (v().not_equal_to(Datum::long(BEYOND_INT)), vec![
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16,
+            ]),
+            (v().greater_than(Datum::long(45)), vec![4, 7, 8, 10]),
+            (v().is_in([7, 20, 70].map(Datum::long)), vec![3, 8, 11]),
+        ] {
+            assert_filtered_ids(&table, predicate, &expected).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_scan_filters_promoted_partition_source() {
+        let table = table_with_promoted_columns().await;
+        let p = || Reference::new("p");
+        let before_beyond_int: Vec<i64> = (1..=12).collect();
+
+        for (predicate, expected) in [
+            (p().less_than(Datum::long(2)), vec![
+                1, 2, 3, 4, 9, 10, 11, 12,
+            ]),
+            (
+                p().less_than(Datum::long(BEYOND_INT)),
+                before_beyond_int.clone(),
+            ),
+            (p().not_equal_to(Datum::long(BEYOND_INT)), before_beyond_int),
+            (p().is_in([1, 7].map(Datum::long)), vec![
+                1, 2, 3, 4, 9, 10, 11, 12,
+            ]),
+            (
+                p().less_than(Datum::long(2))
+                    .and(Reference::new("v").less_than(Datum::long(25))),
+                vec![1, 3, 9, 11],
+            ),
+        ] {
+            assert_filtered_ids(&table, predicate, &expected).await;
         }
     }
 }
