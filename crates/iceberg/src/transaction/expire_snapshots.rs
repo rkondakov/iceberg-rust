@@ -314,6 +314,16 @@ impl StatelessAction for ExpireSnapshotsAction {
             return Ok(ActionCommit::new(vec![], vec![]));
         }
 
+        // A removed ref that moved meanwhile may not have aged out at its new snapshot.
+        let removed_ref_requirements: Vec<TableRequirement> = plan
+            .refs_to_remove
+            .iter()
+            .map(|ref_name| TableRequirement::RefSnapshotIdMatch {
+                r#ref: ref_name.clone(),
+                snapshot_id: metadata.refs.get(ref_name).map(|r| r.snapshot_id),
+            })
+            .collect();
+
         // Drop aged-out refs first, then the snapshots no ref retains anymore.
         let mut updates: Vec<TableUpdate> = plan
             .refs_to_remove
@@ -346,9 +356,9 @@ impl StatelessAction for ExpireSnapshotsAction {
         }
         updates.extend(stats_updates);
 
-        // The ref assertion closes the race where a concurrent writer advances `main` between
+        // The `main` assertion closes the race where a concurrent writer advances `main` between
         // selection and commit, which could orphan a snapshot whose parent we are about to remove.
-        Ok(ActionCommit::new(updates, vec![
+        let mut requirements = vec![
             TableRequirement::UuidMatch {
                 uuid: metadata.uuid(),
             },
@@ -356,7 +366,10 @@ impl StatelessAction for ExpireSnapshotsAction {
                 r#ref: MAIN_BRANCH.to_string(),
                 snapshot_id: metadata.current_snapshot_id(),
             },
-        ]))
+        ];
+        requirements.extend(removed_ref_requirements);
+
+        Ok(ActionCommit::new(updates, requirements))
     }
 }
 
@@ -364,9 +377,11 @@ impl StatelessAction for ExpireSnapshotsAction {
 mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     use chrono::Utc;
 
+    use crate::catalog::MockCatalog;
     use crate::spec::{
         MAIN_BRANCH, Operation, PartitionStatisticsFile, Snapshot, SnapshotReference,
         SnapshotRetention, StatisticsFile, Summary,
@@ -376,7 +391,9 @@ mod tests {
     use crate::transaction::Transaction;
     use crate::transaction::action::ApplyTransactionAction;
     use crate::transaction::expire_snapshots::ExpireSnapshotsAction;
-    use crate::transaction::tests::{make_v1_table, make_v2_minimal_table, make_v2_table};
+    use crate::transaction::tests::{
+        make_v1_table, make_v2_minimal_table, make_v2_table, with_retry_properties,
+    };
     use crate::{TableRequirement, TableUpdate};
 
     // `make_v2_table` carries an older snapshot (ts 1515100955770) and a current
@@ -815,6 +832,116 @@ mod tests {
         assert!(updates.iter().any(
             |u| matches!(u, TableUpdate::RemoveSnapshots { snapshot_ids } if snapshot_ids == &[1])
         ));
+    }
+
+    #[tokio::test]
+    async fn test_ref_aging_asserts_removed_refs() {
+        let now = Utc::now().timestamp_millis();
+        let day_ms = 24 * 60 * 60 * 1000;
+        let table = table_with(
+            vec![
+                snapshot(1, None, 35, now - 10 * day_ms),
+                snapshot(2, None, 36, now - 9 * day_ms),
+                snapshot(3, None, 37, now - 1000),
+            ],
+            vec![
+                ("old-tag", tag(1, Some(day_ms))),
+                ("old-branch", branch_with(2, None, None, Some(day_ms))),
+                ("kept-tag", tag(2, None)),
+                (MAIN_BRANCH, branch(3, None)),
+            ],
+        );
+
+        let requirements = commit_with_fresh_state(action(), &table)
+            .await
+            .unwrap()
+            .take_requirements();
+
+        let ref_match = |name: &str, snapshot_id| TableRequirement::RefSnapshotIdMatch {
+            r#ref: name.to_string(),
+            snapshot_id: Some(snapshot_id),
+        };
+        assert_eq!(requirements, vec![
+            TableRequirement::UuidMatch {
+                uuid: table.metadata().uuid()
+            },
+            ref_match(MAIN_BRANCH, 3),
+            ref_match("old-branch", 2),
+            ref_match("old-tag", 1),
+        ]);
+    }
+
+    #[tokio::test]
+    async fn test_commit_retry_keeps_aged_out_ref_that_moved() {
+        let now = Utc::now().timestamp_millis();
+        let day_ms = 24 * 60 * 60 * 1000;
+        let table = with_retry_properties(
+            table_with(
+                vec![
+                    snapshot(1, None, 35, now - 10 * day_ms),
+                    snapshot(2, None, 36, now - 1000),
+                ],
+                vec![
+                    ("old-tag", tag(1, Some(day_ms))),
+                    (MAIN_BRANCH, branch(2, None)),
+                ],
+            ),
+            "1",
+        )
+        .with_metadata_location(
+            "memory:///table/metadata/00000-9c12d441-03fe-4693-9a96-a0705ddf69c1.metadata.json"
+                .to_string(),
+        );
+        let moved_metadata = table
+            .metadata()
+            .clone()
+            .into_builder(None)
+            .set_ref("old-tag", tag(2, Some(day_ms)))
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        let moved = table.clone().with_metadata(Arc::new(moved_metadata));
+
+        // The tag moves after the first load, so the first attempt is planned on a stale table.
+        let mut catalog = MockCatalog::new();
+        let base = table.clone();
+        let loads = AtomicU32::new(0);
+        let reloaded = moved.clone();
+        catalog.expect_load_table().times(2).returning_st(move |_| {
+            let loaded = match loads.fetch_add(1, Ordering::SeqCst) {
+                0 => base.clone(),
+                _ => reloaded.clone(),
+            };
+            Box::pin(async move { Ok(loaded) })
+        });
+        let current = moved.clone();
+        catalog
+            .expect_update_table()
+            .times(2)
+            .returning_st(move |commit| {
+                let current = current.clone();
+                Box::pin(async move { commit.apply(current) })
+            });
+
+        let tx = Transaction::new(&table);
+        let table = action().apply(tx).unwrap().commit(&catalog).await.unwrap();
+
+        assert_eq!(
+            table.metadata().refs,
+            HashMap::from([
+                (MAIN_BRANCH.to_string(), branch(2, None)),
+                ("old-tag".to_string(), tag(2, Some(day_ms))),
+            ])
+        );
+        assert_eq!(
+            table
+                .metadata()
+                .snapshots()
+                .map(|snapshot| snapshot.snapshot_id())
+                .collect::<Vec<_>>(),
+            vec![2]
+        );
     }
 
     #[tokio::test]
