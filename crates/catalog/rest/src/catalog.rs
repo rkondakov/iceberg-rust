@@ -31,6 +31,7 @@ use iceberg::io::{
     ADLS_SAS_TOKEN, FileIO, FileIOBuilder, GCS_TOKEN, S3_SESSION_TOKEN, StorageConfig,
     StorageCredential, StorageFactory,
 };
+use iceberg::spec::{FormatVersion, TableProperties};
 use iceberg::table::Table;
 use iceberg::{
     Catalog, CatalogBuilder, Error, ErrorKind, Namespace, NamespaceIdent, Result, Runtime,
@@ -515,6 +516,31 @@ pub(crate) fn oauth_params_from_props(props: &HashMap<String, String>) -> HashMa
     }
 
     params
+}
+
+/// Adds the `format-version` property that carries the table's format version, since the create
+/// request has no field for it.
+fn create_table_properties(
+    mut properties: HashMap<String, String>,
+    format_version: FormatVersion,
+) -> Result<HashMap<String, String>> {
+    // V2 cannot be told apart from an unset version, so the server's default applies.
+    if format_version == FormatVersion::V2 {
+        return Ok(properties);
+    }
+
+    let key = TableProperties::PROPERTY_FORMAT_VERSION;
+    let version = (format_version as u8).to_string();
+    match properties.get(key) {
+        Some(explicit) if *explicit != version => Err(Error::new(
+            ErrorKind::DataInvalid,
+            format!("Format version {version} conflicts with property {key}={explicit}"),
+        )),
+        _ => {
+            properties.insert(key.to_string(), version);
+            Ok(properties)
+        }
+    }
 }
 
 struct RestCatalogClient {
@@ -1287,12 +1313,22 @@ impl SessionCatalog for RestSessionCatalog {
     /// are present in both the response from the REST server and the
     /// config provided when creating this `RestSessionCatalog` instance, then
     /// the value provided locally to the `RestSessionCatalog` will take precedence.
+    ///
+    /// A `format_version` other than V2 is sent as the `format-version` property. V2 is also the
+    /// value of an unset `format_version`, so it sends nothing and the server's default applies;
+    /// set the `format-version` property to request V2.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::DataInvalid`] when the `format-version` property differs from a
+    /// `format_version` other than V2.
     async fn create_table(
         &self,
         context: &SessionContext,
         namespace: &NamespaceIdent,
         creation: TableCreation,
     ) -> Result<Table> {
+        let properties = create_table_properties(creation.properties, creation.format_version)?;
         let client = self.client().await?;
 
         let table_ident = TableIdent::new(namespace.clone(), creation.name.clone());
@@ -1308,7 +1344,7 @@ impl SessionCatalog for RestSessionCatalog {
                     partition_spec: creation.partition_spec,
                     write_order: creation.sort_order,
                     stage_create: Some(false),
-                    properties: creation.properties,
+                    properties,
                 }),
         )?;
 
@@ -5069,6 +5105,124 @@ mod tests {
 
         config_mock.assert_async().await;
         create_table_mock.assert_async().await;
+    }
+
+    /// Creates `ns1.test1` with an `owner` property, the typed version if given and the
+    /// `format-version` property if given.
+    async fn create_table_with_format_version(
+        server: &ServerGuard,
+        format_version: Option<FormatVersion>,
+        property: Option<&str>,
+    ) -> Result<Table> {
+        let mut properties = HashMap::from([("owner".to_string(), "testx".to_string())]);
+        if let Some(property) = property {
+            properties.insert("format-version".to_string(), property.to_string());
+        }
+        let creation = TableCreation::builder()
+            .name("test1".to_string())
+            .schema(
+                Schema::builder()
+                    .with_fields(vec![
+                        NestedField::optional(1, "foo", Type::Primitive(PrimitiveType::String))
+                            .into(),
+                    ])
+                    .build()
+                    .unwrap(),
+            )
+            .properties(properties);
+        let creation = match format_version {
+            Some(format_version) => creation.format_version(format_version).build(),
+            None => creation.build(),
+        };
+
+        session_catalog(RestCatalogConfig::builder().uri(server.url()).build())
+            .create_table(
+                &SessionContext::empty(),
+                &NamespaceIdent::new("ns1".to_string()),
+                creation,
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn test_create_table_sends_format_version_property() {
+        // Typed version, explicit property, and the property sent.
+        let cases = [
+            (Some(FormatVersion::V1), None, Some("1")),
+            (Some(FormatVersion::V3), None, Some("3")),
+            (Some(FormatVersion::V3), Some("3"), Some("3")),
+            (Some(FormatVersion::V2), Some("2"), Some("2")),
+            (None, None, None),
+            (None, Some("3"), Some("3")),
+        ];
+        for (format_version, property, sent) in cases {
+            let mut server = Server::new_async().await;
+            create_config_mock(&mut server).await;
+            let mut expected = json!({"owner": "testx"});
+            if let Some(sent) = sent {
+                expected["format-version"] = json!(sent);
+            }
+            let create_table_mock = server
+                .mock("POST", "/v1/namespaces/ns1/tables")
+                .match_request(move |request| {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(request.body().unwrap()).unwrap();
+                    body["properties"] == expected
+                })
+                .with_status(200)
+                .with_body_from_file(format!(
+                    "{}/testdata/{}",
+                    env!("CARGO_MANIFEST_DIR"),
+                    "create_table_response.json"
+                ))
+                .create_async()
+                .await;
+
+            create_table_with_format_version(&server, format_version, property)
+                .await
+                .unwrap_or_else(|e| panic!("{format_version:?}, {property:?}: {e}"));
+
+            create_table_mock.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_create_table_rejects_conflicting_format_version_property() {
+        let cases = [
+            (
+                FormatVersion::V3,
+                "1",
+                "Format version 3 conflicts with property format-version=1",
+            ),
+            (
+                FormatVersion::V1,
+                "2",
+                "Format version 1 conflicts with property format-version=2",
+            ),
+        ];
+        for (format_version, property, message) in cases {
+            let mut server = Server::new_async().await;
+            let get_mock = server
+                .mock("GET", Matcher::Any)
+                .expect(0)
+                .create_async()
+                .await;
+            let post_mock = server
+                .mock("POST", Matcher::Any)
+                .expect(0)
+                .create_async()
+                .await;
+
+            let err =
+                create_table_with_format_version(&server, Some(format_version), Some(property))
+                    .await
+                    .unwrap_err();
+
+            assert_eq!(err.kind(), ErrorKind::DataInvalid);
+            assert_eq!(err.message(), message);
+            get_mock.assert_async().await;
+            post_mock.assert_async().await;
+        }
     }
 
     #[tokio::test]
