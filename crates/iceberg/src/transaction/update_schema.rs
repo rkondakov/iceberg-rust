@@ -96,8 +96,8 @@ impl AddColumn {
 /// This action accumulates schema modifications (column additions and deletions)
 /// via builder methods. At commit time, it validates all operations against the
 /// current table schema, auto-assigns field IDs from `table.metadata().last_column_id()`,
-/// builds a new schema, and emits `AddSchema` + `SetCurrentSchema` updates with a
-/// `CurrentSchemaIdMatch` requirement.
+/// builds a new schema, and emits `AddSchema` + `SetCurrentSchema` updates with
+/// `CurrentSchemaIdMatch` and `LastAssignedFieldIdMatch` requirements.
 ///
 /// # Example
 ///
@@ -568,9 +568,15 @@ impl StatelessAction for UpdateSchemaAction {
             }
         }
 
-        let requirements = vec![TableRequirement::CurrentSchemaIdMatch {
-            current_schema_id: base_schema.schema_id(),
-        }];
+        // A schema can be added without becoming current, and it takes field ids too.
+        let requirements = vec![
+            TableRequirement::CurrentSchemaIdMatch {
+                current_schema_id: base_schema.schema_id(),
+            },
+            TableRequirement::LastAssignedFieldIdMatch {
+                last_assigned_field_id: table.metadata().last_column_id(),
+            },
+        ];
 
         Ok(ActionCommit::new(updates, requirements))
     }
@@ -584,6 +590,7 @@ mod tests {
 
     use as_any::Downcast;
 
+    use crate::memory::tests::new_memory_catalog;
     use crate::spec::{
         DEFAULT_SCHEMA_ID, ListType, Literal, MapType, MappedField, NameMapping, NestedField,
         PrimitiveType, StructType, TableMetadata, TableProperties, Type, VariantType,
@@ -592,9 +599,9 @@ mod tests {
     use crate::test_utils::commit_with_fresh_state;
     use crate::transaction::Transaction;
     use crate::transaction::action::{ActionEntry, ApplyTransactionAction};
-    use crate::transaction::tests::make_v2_table;
+    use crate::transaction::tests::{make_v2_table, make_v3_minimal_table_in_catalog};
     use crate::transaction::update_schema::{AddColumn, DEFAULT_FIELD_ID, UpdateSchemaAction};
-    use crate::{ErrorKind, TableIdent, TableRequirement, TableUpdate};
+    use crate::{Catalog, ErrorKind, TableCommit, TableIdent, TableRequirement, TableUpdate};
 
     // The V2 test table has:
     //   last_column_id: 3
@@ -754,11 +761,112 @@ mod tests {
 
         assert_eq!(updates[1], TableUpdate::SetCurrentSchema { schema_id: -1 });
 
-        // Verify requirement.
-        assert_eq!(requirements.len(), 1);
-        assert_eq!(requirements[0], TableRequirement::CurrentSchemaIdMatch {
-            current_schema_id: table.metadata().current_schema().schema_id()
-        });
+        // Verify requirements.
+        assert_eq!(requirements, vec![
+            TableRequirement::CurrentSchemaIdMatch {
+                current_schema_id: table.metadata().current_schema().schema_id()
+            },
+            TableRequirement::LastAssignedFieldIdMatch {
+                last_assigned_field_id: table.metadata().last_column_id()
+            },
+        ]);
+    }
+
+    #[tokio::test]
+    async fn test_add_column_asserts_last_column_id_above_current_schema() {
+        let table = make_v2_table();
+        let base_schema = table.metadata().current_schema().as_ref().clone();
+        let with_column = |id, name| {
+            base_schema
+                .clone()
+                .into_builder()
+                .with_schema_id(DEFAULT_SCHEMA_ID)
+                .with_fields([
+                    NestedField::optional(id, name, Type::Primitive(PrimitiveType::Int)).into(),
+                ])
+                .build()
+                .unwrap()
+        };
+        let metadata = table
+            .metadata()
+            .clone()
+            .into_builder(None)
+            .add_schema(with_column(9, "not_current"))
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        let table = table.with_metadata(Arc::new(metadata));
+        assert_eq!(base_schema.highest_field_id(), 3);
+
+        let action = Transaction::new(&table)
+            .update_schema()
+            .add_column(AddColumn::optional(
+                "new_col",
+                Type::Primitive(PrimitiveType::Int),
+            ));
+        let mut action_commit = commit_with_fresh_state(action, &table).await.unwrap();
+
+        assert_eq!(action_commit.take_updates(), vec![
+            TableUpdate::AddSchema {
+                schema: with_column(10, "new_col")
+            },
+            TableUpdate::SetCurrentSchema { schema_id: -1 },
+        ]);
+        assert_eq!(action_commit.take_requirements(), vec![
+            TableRequirement::CurrentSchemaIdMatch {
+                current_schema_id: base_schema.schema_id()
+            },
+            TableRequirement::LastAssignedFieldIdMatch {
+                last_assigned_field_id: 9
+            },
+        ]);
+    }
+
+    #[tokio::test]
+    async fn test_add_column_conflicts_with_concurrent_non_current_schema() {
+        let catalog = new_memory_catalog().await;
+        let table = make_v3_minimal_table_in_catalog(&catalog).await;
+        let action = Transaction::new(&table)
+            .update_schema()
+            .add_column(AddColumn::optional(
+                "mine",
+                Type::Primitive(PrimitiveType::Int),
+            ));
+        let mut action_commit = commit_with_fresh_state(action, &table).await.unwrap();
+
+        // The current schema id and `main` stay the same, but the next field id is taken.
+        let concurrent_schema = table
+            .metadata()
+            .current_schema()
+            .as_ref()
+            .clone()
+            .into_builder()
+            .with_fields([NestedField::optional(
+                table.metadata().last_column_id() + 1,
+                "theirs",
+                Type::Primitive(PrimitiveType::Int),
+            )
+            .into()])
+            .build()
+            .unwrap();
+        let concurrent = TableCommit::builder()
+            .ident(table.identifier().clone())
+            .updates(vec![TableUpdate::AddSchema {
+                schema: concurrent_schema,
+            }])
+            .requirements(vec![])
+            .build();
+        catalog.update_table(concurrent).await.unwrap();
+
+        let stale = TableCommit::builder()
+            .ident(table.identifier().clone())
+            .updates(action_commit.take_updates())
+            .requirements(action_commit.take_requirements())
+            .build();
+        let err = catalog.update_table(stale).await.unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::CatalogCommitConflicts);
     }
 
     #[tokio::test]
